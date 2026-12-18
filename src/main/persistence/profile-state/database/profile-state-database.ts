@@ -20,11 +20,13 @@ import {
 } from './profile-state-database-validation'
 
 export const PROFILE_STATE_BUSY_TIMEOUT_MS = 5_000
+type ProfileStateJournalMode = 'wal' | 'delete'
 
 export type OpenProfileStateDatabase = {
   db: Database.Database
   readOnly: boolean
   profileId: string
+  journalMode: ProfileStateJournalMode
 }
 
 export function openWritableProfileStateDatabase(
@@ -77,7 +79,8 @@ export function openProfileStateDatabase(
             timeout: PROFILE_STATE_BUSY_TIMEOUT_MS
           }),
           readOnly: true,
-          profileId
+          profileId,
+          journalMode: 'wal'
         }
       } catch (error) {
         throw new ProfileStateDatabaseOpenError(
@@ -99,12 +102,12 @@ export function openProfileStateDatabase(
 
     // journal_mode can change the header even without row writes; validate everything first.
     migrateProfileStateSchema(probe, storedVersion, profileId)
-    configureProfileStatePragmas(probe)
+    const { journalMode } = configureProfileStatePragmas(probe)
     // Additive tables and indexes older v3 builds ignore (no schema bump); after busy_timeout is set.
     ensureProfileStateDocumentPartsTables(probe)
     hardenSqliteDatabaseFiles(dbPath)
     transferred = true
-    return { db: probe, readOnly: false, profileId }
+    return { db: probe, readOnly: false, profileId, journalMode }
   } catch (error) {
     if (error instanceof ProfileStateDatabaseOpenError) {
       throw error
@@ -171,7 +174,7 @@ export function openProfileStateDatabaseReadOnly(
       throw new Error(`Unsupported profile state database schema: ${storedVersion}`)
     }
     verifyProfileStateSchema(db, profileId)
-    return { db, readOnly: true, profileId }
+    return { db, readOnly: true, profileId, journalMode: 'wal' }
   } catch (error) {
     db.close()
     if (error instanceof ProfileStateDatabaseOpenError) {
@@ -227,19 +230,60 @@ function verifyProfileStateIntegrity(db: Database.Database): void {
   }
 }
 
-function configureProfileStatePragmas(db: Database.Database): void {
-  const journalMode = db.pragma('journal_mode = WAL', { simple: true })
-  if (typeof journalMode !== 'string' || journalMode.toLowerCase() !== 'wal') {
-    throw new Error(`Profile state database does not support WAL (mode: ${String(journalMode)})`)
+let reportedWalFallback = false
+
+/** WAL needs writable sidecars; a rollback journal keeps single-user profiles saving without -shm. */
+export function configureProfileStatePragmas(db: Database.Database): {
+  journalMode: ProfileStateJournalMode
+} {
+  try {
+    const walMode = db.pragma('journal_mode = WAL', { simple: true })
+    if (typeof walMode === 'string' && walMode.toLowerCase() === 'wal') {
+      applyProfileStatePragmas(db, 'wal')
+      return { journalMode: 'wal' }
+    }
+  } catch (walError) {
+    return configureDeleteJournalMode(db, walError)
   }
-  // User state needs FULL durability; macOS checkpoints also need F_FULLFSYNC to flush drive caches.
+  return configureDeleteJournalMode(db)
+}
+
+/** User state needs FULL durability; macOS checkpoints also need F_FULLFSYNC to flush drive caches. */
+function applyProfileStatePragmas(
+  db: Database.Database,
+  journalMode: ProfileStateJournalMode
+): void {
   // Without a limit the WAL keeps the size of the largest transaction ever written.
   db.exec(
-    `PRAGMA foreign_keys = ON;
-     PRAGMA synchronous = FULL;
-     PRAGMA checkpoint_fullfsync = ON;
-     PRAGMA journal_size_limit = 8388608;`
+    journalMode === 'wal'
+      ? `PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = FULL;
+         PRAGMA checkpoint_fullfsync = ON;
+         PRAGMA journal_size_limit = 8388608;`
+      : `PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = FULL;`
   )
+}
+
+function configureDeleteJournalMode(
+  db: Database.Database,
+  walError?: unknown
+): { journalMode: 'delete' } {
+  const mode = db.pragma('journal_mode = DELETE', { simple: true })
+  if (typeof mode !== 'string' || mode.toLowerCase() !== 'delete') {
+    throw new Error(
+      `Profile state database does not support a rollback journal (mode: ${String(mode)})`
+    )
+  }
+  if (!reportedWalFallback) {
+    reportedWalFallback = true
+    console.warn(
+      '[persistence] Profile state WAL is unavailable; using DELETE journal mode',
+      walError ?? 'journal_mode stayed non-WAL'
+    )
+  }
+  applyProfileStatePragmas(db, 'delete')
+  return { journalMode: 'delete' }
 }
 
 function migrateProfileStateSchema(
